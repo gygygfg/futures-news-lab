@@ -137,6 +137,30 @@ def _feed_caixin() -> list[dict]:
 ARTICLE_FEEDS = {"财经早餐": _feed_cjzc, "富途牛牛": _feed_futu, "财新网": _feed_caixin}
 
 
+def fetch_cctv_rows(d: date) -> list[dict]:
+    """新闻联播文字稿(宏观/政策文本源, 非视频)。2016-02-03 起可用。
+
+    标题为具体新闻条目(不含"视频/直播/回放"等标记), 可正常通过 is_readable。
+    """
+    key = f"cctv_{d.strftime('%Y%m%d')}"
+    return _cached_rows(key, lambda: _fetch_cctv_rows_uncached(d))
+
+
+def _fetch_cctv_rows_uncached(d: date) -> list[dict]:
+    if d < date(2016, 2, 3):
+        return []
+    df = ak.news_cctv(date=d.strftime("%Y%m%d"))
+    rows = []
+    for _, r in df.iterrows():
+        title = _s(r.get("title"))
+        content = _s(r.get("content"))
+        raw = _s(r.get("date"))
+        # news_cctv 的 date 为 YYYYMMDD, 需归一化为 ISO(与其它源一致), 否则下游 to_datetime 失败
+        dt = f"{raw[:4]}-{raw[4:6]}-{raw[6:8]}" if len(raw) == 8 and raw.isdigit() else (raw or d.isoformat())
+        rows.append(build_row("新闻联播文字稿", dt, title, content))
+    return rows
+
+
 def _in_range(dt: str, start: date, end: date) -> bool:
     day = (dt or "")[:10]
     if len(day) != 10:
@@ -231,6 +255,11 @@ def live_ws_calendar(conn) -> int:
     return upsert(conn, fetch_ws_calendar_rows(date.today()))
 
 
+def live_cctv(conn) -> int:
+    """新闻联播文字稿(昨日; 完整文字稿通常次日发布, 每日增量入库一天)。"""
+    return upsert(conn, fetch_cctv_rows(date.today() - timedelta(days=1)))
+
+
 _UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
 
 
@@ -274,6 +303,7 @@ LIVE_SOURCES = {
     "财联社": live_cls, "东方财富": live_em, "同花顺": live_ths,
     "新浪财经": live_sina, "上海金属网": live_shmet, "文章源": live_articles,
     "华尔街见闻": live_wscn, "金十数据": live_jin10, "华尔街见闻日历": live_ws_calendar,
+    "新闻联播文字稿": live_cctv,
 }
 
 

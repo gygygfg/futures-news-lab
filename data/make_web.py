@@ -1,8 +1,9 @@
 """生成交互式可视化网页。
 
 输出:
-- web/index.html   自包含交互式页面(内嵌 JSON + ECharts)
-- web/data.json    图表原始数据
+- web/index.html                    自包含页面(内嵌汇总指标 + ECharts; 图表序列按需加载)
+- web/series/{symbol}_{kind}.json   各品种×粒度的 K线/收益序列(前端按需 fetch, 避免 HTML 体积膨胀)
+- web/data.json                     完整图表原始数据(含全部 kline/dates, 供下载)
 """
 
 from __future__ import annotations
@@ -13,31 +14,73 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from load_symbols import name_map, symbol_codes
+
 PROJ = Path(__file__).resolve().parent.parent
 RAW = PROJ / "data" / "raw"
 OUT = PROJ / "web"
 OUT.mkdir(exist_ok=True)
-DIST = PROJ / "web" / "data.json"
+SERIES_DIR = OUT / "series"
+SERIES_DIR.mkdir(exist_ok=True)
+DIST = OUT / "data.json"
 
-SYMBOLS = ["RB0", "CU0", "AU0", "SC0", "IF0", "T0"]
-NAMES = {
-    "RB0": "螺纹钢", "CU0": "沪铜", "AU0": "沪金",
-    "SC0": "原油", "IF0": "沪深300", "T0": "10年国债",
-}
+# 品种清单统一来自 data/symbols.json
+SYMBOLS = symbol_codes()
+NAMES = name_map()
+
+# 粒度 -> 数据目录(与 fetch.py 输出目录一致); 周/月/年由日线重采样, 见下方 RESAMPLE_RULE
+KINDS = ("daily", "weekly", "monthly", "yearly", "hourly", "min30", "min15", "min5")
+KIND_LABEL = {"daily": "日线", "weekly": "周线", "monthly": "月线", "yearly": "年线",
+              "hourly": "60分钟", "min30": "30分钟", "min15": "15分钟", "min5": "5分钟"}
+# 年化波动率系数: 每年交易期数(日线 252, 周 52, 月 12, 年 1; 分钟按每日 4/8/16/48 根)
+ANN_FACTOR = {"daily": 252, "weekly": 52, "monthly": 12, "yearly": 1,
+              "hourly": 252 * 4, "min30": 252 * 8, "min15": 252 * 16, "min5": 252 * 48}
+# 由日线聚合的粒度 -> pandas 重采样频率(周线按周五归组; 标签取期内最后一个真实交易日)
+RESAMPLE_RULE = {"weekly": "W-FRI", "monthly": "ME", "yearly": "YE"}
+# 重采样聚合方式: 开=首、高=最高、低=最低、收=末、量=累计、持仓/结算=末
+RESAMPLE_AGG = {"open": "first", "high": "max", "low": "min", "close": "last",
+                "volume": "sum", "hold": "last", "settle": "last"}
 # ---------- 数据 ----------
 
+_DAILY_CACHE: dict[str, pd.DataFrame] = {}
+
+
+def load_daily(symbol: str) -> pd.DataFrame:
+    """日线只读一次, 供 daily 与周/月/年重采样共用。"""
+    if symbol not in _DAILY_CACHE:
+        df = pd.read_csv(RAW / "daily" / f"{symbol}.csv", parse_dates=["date"])
+        _DAILY_CACHE[symbol] = df.sort_values("date").reset_index(drop=True)
+    return _DAILY_CACHE[symbol]
+
+
+def resample_daily(daily: pd.DataFrame, kind: str) -> pd.DataFrame:
+    """把日线聚合成周/月/年线, 日期标签用期内最后一个真实交易日(避免周末/节假日标签)。"""
+    rule = RESAMPLE_RULE[kind]
+    d = daily.set_index("date")
+    grouper = pd.Grouper(freq=rule)
+    out = d.groupby(grouper).agg({c: RESAMPLE_AGG[c] for c in d.columns if c in RESAMPLE_AGG})
+    out = out[out["close"].notna()]
+    last_date = d.index.to_series().groupby(grouper).max()
+    out.index = last_date.reindex(out.index)
+    out.index.name = "date"
+    return out.reset_index()
+
+
 def load(kind: str, symbol: str) -> pd.DataFrame:
+    if kind in RESAMPLE_RULE:
+        return resample_daily(load_daily(symbol), kind)
     df = pd.read_csv(RAW / kind / f"{symbol}.csv", parse_dates=["date"])
     return df.sort_values("date").reset_index(drop=True)
 
 
-def analyse(kind: str, symbol: str) -> dict:
+def analyse(kind: str, symbol: str) -> tuple[dict, dict]:
+    """返回 (汇总指标, 图表序列)。序列单独落盘, 避免 index.html 内嵌数据过大。"""
     d = load(kind, symbol)
     ret = ((d["close"] / d["close"].shift(1) - 1) * 100).values
     base = d["close"]
     mdd = float((base / base.cummax() - 1).min())
     r = ret[np.isfinite(ret)]
-    ann_vol = float(r.std() * np.sqrt(252 if kind == "daily" else 252 * 4))
+    ann_vol = float(r.std() * np.sqrt(ANN_FACTOR[kind]))
 
     # 偏度 / 峰度(超额) 与收益率分布直方图(叠加正态拟合)
     skew = float(pd.Series(r).skew())
@@ -55,10 +98,11 @@ def analyse(kind: str, symbol: str) -> dict:
     win_rate = float((r > 0).mean())
     var95 = float(np.percentile(r, 5))
 
-    return {
+    summary = {
         "symbol": symbol,
         "name": NAMES[symbol],
         "kind": kind,
+        "kind_label": KIND_LABEL[kind],
         "n": int(len(d)),
         "span": [d["date"].iloc[0].isoformat(), d["date"].iloc[-1].isoformat()],
         "ann_vol": ann_vol,
@@ -77,35 +121,55 @@ def analyse(kind: str, symbol: str) -> dict:
             "counts": [int(x) for x in counts],
             "normal": [round(float(x), 2) for x in normal],
         },
-        # 图表数据
+    }
+    # 图表序列单独落盘(前端按需 fetch), 避免 46 品种 × 5 粒度内嵌导致 HTML 体积爆炸
+    series = {
         "kline": [
             [row.date.timestamp() * 1000, row.open, row.close, row.low, row.high, row.volume]
             for row in d.itertuples()
         ],
         "dates": [row.date.isoformat() for row in d.itertuples()],
     }
+    return summary, series
+
+
+NOTE = ("周/月/年线由日线聚合(开=期内首价、高=最高、低=最低、收=末价、量=累计), 历史长度与日线一致; "
+        "分钟级为免费源窗口上限(5分钟≈3周、15分钟≈2.5个月、30分钟≈4个月、60分钟≈8.5个月)。")
 
 
 def main() -> None:
-    payload: dict = {"symbols": [], "note": "日线跨期>1年; 小时级为免费源历史窗口"}
-    for kind in ("daily", "hourly"):
+    payload: dict = {
+        "symbols": [],
+        "kinds": [{"kind": k, "label": KIND_LABEL[k]} for k in KINDS],
+        "note": NOTE,
+    }
+    full: dict = {"symbols": [], "note": NOTE}
+    for kind in KINDS:
         for sym in SYMBOLS:
             try:
-                payload["symbols"].append(analyse(kind, sym))
+                summary, series = analyse(kind, sym)
             except Exception as exc:  # noqa: BLE001
                 print(f"! {kind}/{sym}: {type(exc).__name__}: {exc}")
+                continue
+            payload["symbols"].append(summary)
+            full["symbols"].append({**summary, **series})
+            (SERIES_DIR / f"{sym}_{kind}.json").write_text(
+                json.dumps(series, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
 
-    DATA = json.dumps(payload, ensure_ascii=False)
-    DIST.write_text(DATA, encoding="utf-8")
+    # 完整数据(含 kline/dates)仅供下载, 页面不加载
+    DIST.write_text(json.dumps(full, ensure_ascii=False), encoding="utf-8")
 
+    # 页面只内嵌汇总指标 + 序列清单, K线/收益序列按需 fetch
+    DATA = json.dumps({**payload, "series_base": "series/"}, ensure_ascii=False)
     html = TEMPLATE.replace("%%DATA%%", DATA)
     (OUT / "index.html").write_text(html, encoding="utf-8")
 
-    # 汇总打印
-    print(f"[web] 文件: {OUT / 'index.html'} ({len(html)/1024:.0f}KB), {DIST.name}")
-    print(f"{'品种':<6}{'粒度':<7}{'样本':>6}{'年化波动':>10}{'最大回撤':>10}{'偏度':>9}{'峰度':>9}")
+    n_series = len(list(SERIES_DIR.glob("*.json")))
+    print(f"[web] index.html {len(html)/1024:.0f}KB | data.json {DIST.stat().st_size/1024/1024:.1f}MB | "
+          f"series {n_series} 个 | 品种 {len(SYMBOLS)} × 粒度 {len(KINDS)}")
+    print(f"{'品种':<8}{'粒度':<7}{'样本':>6}{'年化波动':>10}{'最大回撤':>10}{'偏度':>9}{'峰度':>9}")
     for s in payload["symbols"]:
-        print(f"{s['name']:<6}{('日' if s['kind']=='daily' else '时'):<6}{s['n']:>6}"
+        print(f"{s['name']:<8}{s['kind_label']:<7}{s['n']:>6}"
               f"{s['ann_vol']:>9.2f}%{s['mdd'] * 100:>9.2f}%{s['skew']:>9.2f}{s['kurt']:>9.2f}")
 
 
@@ -169,7 +233,13 @@ TEMPLATE = r"""<!DOCTYPE html>
     <label>粒度
       <select id="kind">
         <option value="daily">日线</option>
+        <option value="weekly">周线</option>
+        <option value="monthly">月线</option>
+        <option value="yearly">年线</option>
         <option value="hourly">60分钟</option>
+        <option value="min30">30分钟</option>
+        <option value="min15">15分钟</option>
+        <option value="min5">5分钟</option>
       </select>
     </label>
     <button id="btn">刷新</button>
@@ -231,6 +301,18 @@ TEMPLATE = r"""<!DOCTYPE html>
 </div>
 <script>
 const DATA = %%DATA%%;
+const SERIES_BASE = DATA.series_base || 'series/';
+// 图表序列(K线/收益)按需加载并缓存到品种对象上, 避免一次性内嵌全部品种×粒度
+async function ensureSeries(s){
+  if(s.kline) return s;
+  const resp = await fetch(`${SERIES_BASE}${s.symbol}_${s.kind}.json`);
+  if(!resp.ok) throw new Error(`序列加载失败 ${s.symbol}/${s.kind} (HTTP ${resp.status})`);
+  const j = await resp.json();
+  s.kline = j.kline; s.dates = j.dates;
+  const clos = s.kline.map(x => x[2]);
+  s.retSeries = clos.map((c,i)=> i===0 ? null : +((c/clos[i-1]-1)*100).toFixed(3));
+  return s;
+}
 function shortDate(v){
   if(v.endsWith('T00:00:00')) return v.slice(0,10);          // 日线
   if(v.length>10) return v.slice(0,16).replace('T',' ');      // 小时线
@@ -246,8 +328,14 @@ function clickedDay(p, s){
 
 function pick(){return DATA.symbols.find(s=>s.symbol==document.getElementById('symbol').value && s.kind==document.getElementById('kind').value)||DATA.symbols[0];}
 
-function render(){
-  const s = pick();
+async function render(){
+  let s = pick();
+  try { s = await ensureSeries(s); }
+  catch(e){
+    document.getElementById('kpis').innerHTML =
+      `<div class="kpi"><div class="l">数据加载失败</div><div class="v bad">${e.message}</div></div>`;
+    return;
+  }
   document.getElementById('symbol').value = s.symbol;
   document.getElementById('kind').value = s.kind;
   // KPI
@@ -337,12 +425,6 @@ function render(){
 window.addEventListener('resize',()=>{[].forEach.call(document.querySelectorAll('.chart'),c=>echarts.getInstanceByDom(c)&&echarts.getInstanceByDom(c).resize());});
 </script>
 <script>
-// 在DATA加载后用 close 差分构造收益序列
-function buildRetSeries(s){
-  const clos=s.kline.map(r=>r[2]);
-  return clos.map((c,i)=> i===0?null:+( (c/clos[i-1]-1)*100 ).toFixed(3));
-}
-
 // ---- 数据统计表 ----
 function renderStats(s){
   const box=document.getElementById('statsTable');
@@ -376,10 +458,13 @@ function toCSV(s){
   s.kline.forEach((r,i)=>lines.push([s.dates[i], r[1], r[4], r[3], r[2], r[5]].join(',')));
   return lines.join('\n');
 }
-function toCSVAll(){
+async function toCSVAll(){
   const lines=['symbol,name,kind,date,open,high,low,close,volume'];
-  DATA.symbols.forEach(s=>s.kline.forEach((r,i)=>lines.push(
-    [s.symbol, s.name, s.kind, s.dates[i], r[1], r[4], r[3], r[2], r[5]].join(','))));
+  for(const s of DATA.symbols){
+    await ensureSeries(s);
+    s.kline.forEach((r,i)=>lines.push(
+      [s.symbol, s.name, s.kind, s.dates[i], r[1], r[4], r[3], r[2], r[5]].join(',')));
+  }
   return lines.join('\n');
 }
 
@@ -506,17 +591,14 @@ function showNewsForDate(symbol, day){
   const sel=document.getElementById('symbol');
   const syms=[...new Set(DATA.symbols.map(s=>s.symbol))];
   sel.innerHTML=syms.map(x=>`<option value="${x}">${DATA.symbols.find(s=>s.symbol===x).name} (${x})</option>`).join('');
-  // 修正收益序列用 close 差分
-  DATA.symbols.forEach(s=>{s.retSeries=buildRetSeries(s);});
-  // 覆盖 ret chart 的收益来源
   render();
   document.getElementById('btn').addEventListener('click',render);
   document.getElementById('symbol').addEventListener('change',render);
   document.getElementById('kind').addEventListener('change',render);
   // 数据下载
-  document.getElementById('dlNote').textContent='CSV 由当前页面内嵌数据实时生成，字段: date,open,high,low,close,volume（全部品种含 symbol,name,kind）。';
-  document.getElementById('dlCur').addEventListener('click',()=>{const s=pick();download(`${s.symbol}_${s.kind}.csv`,toCSV(s));});
-  document.getElementById('dlAll').addEventListener('click',()=>download('futures_all.csv',toCSVAll()));
+  document.getElementById('dlNote').textContent='CSV 由前端按需加载的序列实时生成，字段: date,open,high,low,close,volume（全部品种含 symbol,name,kind）。';
+  document.getElementById('dlCur').addEventListener('click',async()=>{const s=await ensureSeries(pick());download(`${s.symbol}_${s.kind}.csv`,toCSV(s));});
+  document.getElementById('dlAll').addEventListener('click',async()=>{download('futures_all.csv', await toCSVAll());});
   // 新闻情绪数据(运行时加载), 加载后重绘以叠加"显著相关日"标记
   fetch('news_impact.json').then(r=>r.ok?r.json():null).then(j=>{if(j){NEWS=j;render();}})
     .catch(()=>renderNews(pick()));

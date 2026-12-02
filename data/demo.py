@@ -22,15 +22,17 @@ import matplotlib.pyplot as plt
 import matplotlib.dates as mdates
 from matplotlib.ticker import MaxNLocator
 
+from load_symbols import name_map, symbol_codes
+
 RAW = Path(__file__).resolve().parent / "raw"
 OUT = Path(__file__).resolve().parent / "demo"
 OUT.mkdir(exist_ok=True)
 
-SYMBOLS = ["RB0", "CU0", "AU0", "SC0", "IF0", "T0"]
-NAMES = {
-    "RB0": "螺纹钢", "CU0": "沪铜", "AU0": "沪金",
-    "SC0": "原油", "IF0": "沪深300", "T0": "10年国债",
-}
+# 品种清单统一来自 data/symbols.json
+SYMBOLS = symbol_codes()
+NAMES = name_map()
+# 策略图仅展示代表性品种(非品种清单; 清单见 data/symbols.json)
+STRATEGY_CODES = [s for s in ("RB0", "CU0", "AU0", "IF0") if s in NAMES]
 plt.rcParams["font.sans-serif"] = ["SimHei", "Noto Sans CJK SC", "DejaVu Sans"]
 plt.rcParams["axes.unicode_minus"] = False
 
@@ -56,20 +58,30 @@ def strategy_equity(df: pd.DataFrame, fast: int = 10, slow: int = 40) -> pd.Data
     return out.dropna()
 
 
+def _grid(n: int, ncols: int = 4) -> tuple[int, int]:
+    """按品种数计算子图行列, 保证网格能容纳全部品种。"""
+    return (n + ncols - 1) // ncols, ncols
+
+
 def plot_daily_prices() -> None:
-    fig, axes = plt.subplots(2, 3, figsize=(15, 7), sharex=True)
-    for ax, sym in zip(axes.ravel(), SYMBOLS):
+    nrow, ncol = _grid(len(SYMBOLS))
+    fig, axes = plt.subplots(nrow, ncol, figsize=(4.2 * ncol, 2.4 * nrow), sharex=True, squeeze=False)
+    flat = axes.ravel()
+    for ax, sym in zip(flat, SYMBOLS):
         d = load_daily(sym)
         norm = d["close"] / d["close"].iloc[0] * 100
-        ax.plot(d.index, norm, lw=1.1)
-        ax.set_title(f"{NAMES[sym]} ({sym})", fontsize=10)
+        ax.plot(d.index, norm, lw=1.0)
+        ax.set_title(f"{NAMES[sym]} ({sym})", fontsize=9)
         ax.grid(alpha=0.3)
         ax.yaxis.set_major_locator(MaxNLocator(4))
         ax.xaxis.set_major_locator(mdates.YearLocator())
         ax.xaxis.set_major_formatter(mdates.DateFormatter("%Y"))
-    fig.suptitle("全历史 主力连续日线价格(归一化=100)", fontsize=13)
+        ax.tick_params(labelsize=7)
+    for ax in flat[len(SYMBOLS):]:
+        ax.axis("off")
+    fig.suptitle(f"全历史 主力连续日线价格(归一化=100) — {len(SYMBOLS)} 品种", fontsize=13)
     fig.tight_layout()
-    fig.savefig(OUT / "01_daily_prices.png", dpi=110)
+    fig.savefig(OUT / "01_daily_prices.png", dpi=100)
     plt.close(fig)
 
 
@@ -107,7 +119,7 @@ def plot_hourly_kline() -> None:
 
 def plot_strategy() -> None:
     fig, ax = plt.subplots(figsize=(13, 6))
-    for sym in ["RB0", "CU0", "AU0", "IF0"]:
+    for sym in STRATEGY_CODES:
         eq = strategy_equity(load_daily(sym))
         ax.plot(eq.index, eq["strat"], lw=1.2, label=f"{NAMES[sym]} MA10×40 策略")
     ax.plot(eq.index, eq["buyhold"], lw=1.0, ls="--", color="tab:gray", label="buy & hold (IF0)")
@@ -121,8 +133,10 @@ def plot_strategy() -> None:
 
 def plot_return_dist() -> None:
     """收益率分布直方图 + 正态拟合, 标注偏度/超额峰度。"""
-    fig, axes = plt.subplots(2, 3, figsize=(15, 7))
-    for ax, sym in zip(axes.ravel(), SYMBOLS):
+    nrow, ncol = _grid(len(SYMBOLS))
+    fig, axes = plt.subplots(nrow, ncol, figsize=(4.2 * ncol, 2.4 * nrow), squeeze=False)
+    flat = axes.ravel()
+    for ax, sym in zip(flat, SYMBOLS):
         r = daily_returns(load_daily(sym)).values * 100
         mu, sd = float(np.mean(r)), float(np.std(r, ddof=1))
         ax.hist(r, bins=50, density=True, color="tab:blue", alpha=0.55, label="收益率分布")
@@ -131,13 +145,16 @@ def plot_return_dist() -> None:
         ax.plot(xs, pdf, color="tab:orange", lw=1.4, label="正态拟合")
         sk = float(pd.Series(r).skew())
         ku = float(pd.Series(r).kurt())
-        ax.set_title(f"{NAMES[sym]} ({sym})  偏度 {sk:+.2f}  峰度 {ku:+.2f}", fontsize=10)
+        ax.set_title(f"{NAMES[sym]} ({sym})  偏度 {sk:+.2f}  峰度 {ku:+.2f}", fontsize=9)
         ax.grid(alpha=0.3)
         ax.yaxis.set_major_locator(MaxNLocator(4))
-    axes.ravel()[0].legend(fontsize=8)
+        ax.tick_params(labelsize=7)
+    for ax in flat[len(SYMBOLS):]:
+        ax.axis("off")
+    flat[0].legend(fontsize=8)
     fig.suptitle("日线收益率分布(直方图) vs 正态拟合 — 偏度 / 超额峰度", fontsize=13)
     fig.tight_layout()
-    fig.savefig(OUT / "05_return_dist.png", dpi=110)
+    fig.savefig(OUT / "05_return_dist.png", dpi=100)
     plt.close(fig)
 
 

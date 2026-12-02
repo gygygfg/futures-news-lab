@@ -15,13 +15,15 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 
+from load_symbols import name_map, symbol_codes
 from news_db import PROJ, SOURCE_META, connect, rebuild_sentiment_cache
 
 RAW = PROJ / "data" / "raw" / "daily"
 OUT = PROJ / "web" / "news_impact.json"
 
-SYMBOLS = ["RB0", "CU0", "AU0", "SC0", "IF0", "T0"]
-NAMES = {"RB0": "螺纹钢", "CU0": "沪铜", "AU0": "沪金", "SC0": "原油", "IF0": "沪深300", "T0": "10年国债"}
+# 品种清单统一来自 data/symbols.json
+SYMBOLS = symbol_codes()
+NAMES = name_map()
 
 # 新闻影响时效: 2周(14 自然日 / 约 10 个交易日)
 HORIZON_DAYS = 14
@@ -103,11 +105,13 @@ def symbol_series(sym: str, sent_daily: pd.DataFrame, macro: pd.DataFrame) -> pd
     idx = pd.to_datetime(p.index)
 
     s = sent_daily[sent_daily["symbol"] == sym].copy()
-    s["date"] = pd.to_datetime(s["date"])
+    s["date"] = pd.to_datetime(s["date"], errors="coerce")
+    s = s.dropna(subset=["date"])
     sym_sent = _decayed_sentiment(s.set_index("date")["sent"], idx)
 
     m = macro.copy()
-    m["date"] = pd.to_datetime(m["date"])
+    m["date"] = pd.to_datetime(m["date"], errors="coerce")
+    m = m.dropna(subset=["date"])
     macro_decay = _decayed_sentiment(m.set_index("date")["macro"], idx)
 
     df = p.copy()
@@ -167,6 +171,12 @@ def analyse(sym: str, sent: pd.DataFrame, macro: pd.DataFrame, sent_daily: pd.Da
                 "source_url": SOURCE_HOME.get(r.source, ""),
                 "sent": None if r.sentiment is None or pd.isna(r.sentiment) else round(float(r.sentiment), 3),
             })
+
+    # 控制网页体积: 每个显著相关日最多保留 12 条(按情绪强度降序), 其余仅计入 news_count
+    sig_news = {
+        d: sorted(items, key=lambda x: abs(x["sent"] or 0.0), reverse=True)[:12]
+        for d, items in sig_news.items()
+    }
 
     # 时间序列(供网页): 仅含有新闻的日子
     ts = df[df["sym_sent"] != 0][["date", "sym_sent", "macro", "ret_fwd", "ret_next"]].tail(400)

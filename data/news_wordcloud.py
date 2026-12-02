@@ -16,14 +16,16 @@ from pathlib import Path
 
 import pandas as pd
 
+from load_symbols import name_map, symbol_codes
 from news_db import PROJ, connect
 
 RAW = PROJ / "data" / "raw" / "daily"
 OUT = PROJ / "web" / "news_wordcloud.json"
 TOP_N = 60
 
-SYMBOLS = ["RB0", "CU0", "AU0", "SC0", "IF0", "T0"]
-NAMES = {"RB0": "螺纹钢", "CU0": "沪铜", "AU0": "沪金", "SC0": "原油", "IF0": "沪深300", "T0": "10年国债"}
+# 品种清单统一来自 data/symbols.json
+SYMBOLS = symbol_codes()
+NAMES = name_map()
 
 ALLOWED_EN = {"OPEC", "MLF", "LPR", "CPI", "PPI", "GDP", "PMI", "WTI", "EIA", "FOMC", "ETF", "SHFE", "CFTC"}
 
@@ -122,7 +124,7 @@ def main() -> None:
         for kw, n in freq[sym].items():
             if kw not in top[sym]:
                 continue
-            news = sorted(knews[sym][kw], key=lambda x: x[0], reverse=True)[:10]
+            news = sorted(knews[sym][kw], key=lambda x: x[0], reverse=True)[:5]
             items.append({
                 "name": kw,
                 "value": n,

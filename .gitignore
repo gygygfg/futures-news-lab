@@ -28,6 +28,7 @@ data/news/cache/
 
 # ---- 生成的网页产物(由 make_web.py / news_*.py 生成) ----
 web/data.json
+web/series/
 web/news_impact.json
 web/news_wordcloud.json
 web/index.html

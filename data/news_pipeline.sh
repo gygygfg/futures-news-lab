@@ -2,8 +2,8 @@
 # 新闻采集流水线: 实时抓取 -> 情感打分 -> 影响分析
 # 用法: news_pipeline.sh [collect|retrain]
 set -euo pipefail
-cd /root/code/data_mining
-UV=/root/.local/bin/uv
+cd "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+UV="${UV:-$(command -v uv || echo /root/.local/bin/uv)}"
 mode="${1:-collect}"
 
 echo "[$(date '+%F %T')] fetch live ..."
